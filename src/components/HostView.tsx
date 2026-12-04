@@ -23,6 +23,7 @@ import { DEFAULT_QUESTIONS } from '../shared/defaultQuestions';
 import { OPTION_THEMES } from '../shared/optionMeta';
 import type { ClientToServerMessage, QuizQuestion, RoomSnapshot } from '../shared/quizTypes';
 import { playBeep, playLeaderboardFanfare, playRevealChime } from '../utils/soundFx';
+import { BackgroundMusicControl } from './BackgroundMusicControl';
 import { CartoonAvatar } from './CartoonAvatar';
 import { QuestionBankModal } from './QuestionBankModal';
 
@@ -292,18 +293,19 @@ export const HostView: React.FC<HostViewProps> = ({
               ) : (
                 <VolumeX className="w-4 h-4 text-slate-500" />
               )}
-              {soundEnabled ? 'Âm thanh: Bật' : 'Âm thanh: Tắt'}
+              {soundEnabled ? 'Hiệu ứng: Bật' : 'Hiệu ứng: Tắt'}
             </button>
           </nav>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
+            <BackgroundMusicControl />
             <button
               type="button"
               onClick={() => sendMessage({ type: 'HOST_RESET_GAME' })}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#162244] hover:bg-[#1E2D59] border border-indigo-400/30 text-slate-100 text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-[#162244] hover:bg-[#1E2D59] border border-indigo-400/30 text-slate-100 text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <RotateCcw className="w-4 h-4 text-cyan-400" />
-              Về màn hình QR
+              <span className="hidden sm:inline">Về màn hình QR</span>
             </button>
           </div>
         </div>
