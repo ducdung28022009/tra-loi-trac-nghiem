@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { HostView } from './components/HostView';
 import { PlayerView } from './components/PlayerView';
+import { ServerlessTransport } from './shared/mqttTransport';
 import type {
   ClientToServerMessage,
   RoomSnapshot,
@@ -28,6 +29,16 @@ function getOrCreatePlayerId(): string {
   return id;
 }
 
+function isStaticOnlyHost(): boolean {
+  const host = window.location.hostname;
+  return (
+    host.endsWith('.github.io') ||
+    host.endsWith('.netlify.app') ||
+    host.endsWith('.vercel.app') ||
+    host.endsWith('.pages.dev')
+  );
+}
+
 export default function App() {
   const initial = getInitialRoute();
   const [role, setRole] = useState<AppRole>(initial.role);
@@ -40,12 +51,35 @@ export default function App() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const serverlessRef = useRef<ServerlessTransport | null>(null);
   const roleRef = useRef<AppRole>(role);
   const hasJoinedRef = useRef<boolean>(hasJoined);
   roleRef.current = role;
   hasJoinedRef.current = hasJoined;
 
+  const handleServerMessage = useCallback((msg: ServerToClientMessage) => {
+    if (msg.type === 'STATE_SYNC') {
+      setSnapshot(msg.snapshot);
+      if (roleRef.current === 'host') {
+        sessionStorage.setItem('quiz_host_room', msg.snapshot.roomCode);
+      }
+    } else if (msg.type === 'PLAYER_JOINED_ACK') {
+      setHasJoined(true);
+      setErrorMessage(null);
+      setSnapshot(msg.snapshot);
+    } else if (msg.type === 'ERROR') {
+      setErrorMessage(msg.message);
+      if (msg.message.includes('không tồn tại') || msg.message.includes('Phiên chơi cũ')) {
+        setHasJoined(false);
+      }
+    }
+  }, []);
+
   const sendMessage = useCallback((msg: ClientToServerMessage) => {
+    if (serverlessRef.current) {
+      serverlessRef.current.send(msg);
+      return;
+    }
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(msg));
@@ -55,15 +89,54 @@ export default function App() {
   useEffect(() => {
     let disposed = false;
     let reconnectTimer: number | null = null;
+    let wsOpenedOnce = false;
 
-    const connect = () => {
+    const startServerless = () => {
+      if (disposed || serverlessRef.current) return;
+      wsRef.current?.close();
+      wsRef.current = null;
+      const savedHostRoom = sessionStorage.getItem('quiz_host_room') ?? undefined;
+      const transport = new ServerlessTransport(
+        roleRef.current,
+        playerId,
+        handleServerMessage,
+        setConnected,
+        savedHostRoom
+      );
+      serverlessRef.current = transport;
+      if (roleRef.current === 'player') {
+        const savedRoom = sessionStorage.getItem('quiz_player_room');
+        if (hasJoinedRef.current && savedRoom) {
+          transport.send({
+            type: 'PLAYER_RECONNECT',
+            roomCode: savedRoom,
+            playerId,
+          });
+        }
+      }
+    };
+
+    const connectWs = () => {
       if (disposed) return;
+      if (isStaticOnlyHost()) {
+        startServerless();
+        return;
+      }
+
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const wsUrl = `${protocol}//${window.location.host}/ws`;
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
+      const wsFallbackTimer = window.setTimeout(() => {
+        if (!wsOpenedOnce && !disposed) {
+          startServerless();
+        }
+      }, 2500);
+
       ws.onopen = () => {
+        wsOpenedOnce = true;
+        clearTimeout(wsFallbackTimer);
         if (disposed) {
           ws.close();
           return;
@@ -89,42 +162,35 @@ export default function App() {
       ws.onmessage = (event) => {
         try {
           const msg = JSON.parse(event.data) as ServerToClientMessage;
-          if (msg.type === 'STATE_SYNC') {
-            setSnapshot(msg.snapshot);
-            if (roleRef.current === 'host') {
-              sessionStorage.setItem('quiz_host_room', msg.snapshot.roomCode);
-            }
-          } else if (msg.type === 'PLAYER_JOINED_ACK') {
-            setHasJoined(true);
-            setErrorMessage(null);
-            setSnapshot(msg.snapshot);
-          } else if (msg.type === 'ERROR') {
-            setErrorMessage(msg.message);
-            if (msg.message.includes('không tồn tại') || msg.message.includes('Phiên chơi cũ')) {
-              setHasJoined(false);
-            }
-          }
+          handleServerMessage(msg);
         } catch {
           // ignore malformed messages
         }
       };
 
       ws.onclose = () => {
+        clearTimeout(wsFallbackTimer);
         setConnected(false);
-        if (!disposed) {
-          reconnectTimer = window.setTimeout(connect, 1500);
+        if (disposed || serverlessRef.current) return;
+        if (!wsOpenedOnce) {
+          startServerless();
+        } else {
+          reconnectTimer = window.setTimeout(connectWs, 1500);
         }
       };
     };
 
-    connect();
+    connectWs();
 
     return () => {
       disposed = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
       wsRef.current?.close();
+      wsRef.current = null;
+      serverlessRef.current?.dispose();
+      serverlessRef.current = null;
     };
-  }, [playerId, role]);
+  }, [playerId, role, handleServerMessage]);
 
   const switchToPlayer = () => {
     const code = snapshot?.roomCode ?? '';

@@ -94,10 +94,12 @@ export const HostView: React.FC<HostViewProps> = ({
 
   const joinUrl = useMemo(() => {
     if (!snapshot) return '';
-    const base = customBaseUrl.trim()
-      ? customBaseUrl.trim().replace(/\/+$/, '')
-      : window.location.origin;
-    return `${base}/?join=${snapshot.roomCode}`;
+    if (customBaseUrl.trim()) {
+      return `${customBaseUrl.trim().replace(/\/+$/, '')}/?join=${snapshot.roomCode}`;
+    }
+    const cleanPath = window.location.pathname.replace(/index\.html$/, '');
+    const normalizedPath = cleanPath.endsWith('/') ? cleanPath : `${cleanPath}/`;
+    return `${window.location.origin}${normalizedPath}?join=${snapshot.roomCode}`;
   }, [snapshot, customBaseUrl]);
 
   // Drift-compensated countdown timer synced with serverNow & questionEndsAt
