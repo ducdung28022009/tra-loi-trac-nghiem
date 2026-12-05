@@ -45,6 +45,14 @@ function parseCsvLine(line: string, delimiter: string): string[] {
   return result;
 }
 
+function parseTimeLimitSec(raw: unknown): number | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  const str = String(raw).trim().replace(/giây|sec|s$/i, '').trim();
+  const num = Number(str);
+  if (!Number.isFinite(num) || num <= 0) return undefined;
+  return Math.max(5, Math.min(300, Math.round(num)));
+}
+
 export function parseQuestionsFromText(rawText: string): ParseResult {
   const trimmed = rawText.trim();
   const warnings: string[] = [];
@@ -89,12 +97,17 @@ export function parseQuestionsFromText(rawText: string): ParseResult {
           correctIdx = normalizeAnswerLetter(String(item.dapAnDung));
         }
 
+        const timeLimitSec = parseTimeLimitSec(
+          item.timeLimitSec ?? item.time ?? item.thoiGian ?? item.duration
+        );
+
         if (qText && opts.length >= 4 && correctIdx !== null) {
           questions.push({
             id: `imported-${idx + 1}-${Date.now()}`,
             question: qText,
             options: [opts[0], opts[1], opts[2], opts[3]],
             correctIndex: correctIdx,
+            ...(timeLimitSec !== undefined ? { timeLimitSec } : {}),
           });
         } else {
           warnings.push(`Dòng JSON #${idx + 1} thiếu câu hỏi, 4 đáp án hoặc đáp án đúng.`);
@@ -108,7 +121,7 @@ export function parseQuestionsFromText(rawText: string): ParseResult {
     }
   }
 
-  // 2. Try CSV / Pipe / Tab delimited (6 columns: Question | A | B | C | D | Correct)
+  // 2. Try CSV / Pipe / Tab delimited (6 or 7 columns: Question | A | B | C | D | Correct | [TimeSec])
   const lines = trimmed
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -139,12 +152,14 @@ export function parseQuestionsFromText(rawText: string): ParseResult {
         return;
       }
       const correctIdx = normalizeAnswerLetter(cols[5]);
+      const timeLimitSec = parseTimeLimitSec(cols[6]);
       if (cols[0] && cols[1] && cols[2] && cols[3] && cols[4] && correctIdx !== null) {
         csvQuestions.push({
           id: `csv-${idx + 1}-${Date.now()}`,
           question: cols[0],
           options: [cols[1], cols[2], cols[3], cols[4]],
           correctIndex: correctIdx,
+          ...(timeLimitSec !== undefined ? { timeLimitSec } : {}),
         });
       } else {
         warnings.push(`Dòng ${idx + 1} không hợp lệ (cần: Câu hỏi, A, B, C, D, Đáp án đúng).`);
@@ -163,10 +178,12 @@ export function parseQuestionsFromText(rawText: string): ParseResult {
   // C. ...
   // D. ...
   // Đáp án: B
+  // Thời gian: 20s (tùy chọn)
   const txtQuestions: QuizQuestion[] = [];
   let currentQ = '';
   let opts: Array<string | null> = [null, null, null, null];
   let currentCorrect: 0 | 1 | 2 | 3 | null = null;
+  let currentTime: number | undefined = undefined;
 
   const flushBlock = () => {
     if (currentQ && opts[0] && opts[1] && opts[2] && opts[3]) {
@@ -175,6 +192,7 @@ export function parseQuestionsFromText(rawText: string): ParseResult {
         question: currentQ.trim(),
         options: [opts[0], opts[1], opts[2], opts[3]],
         correctIndex: currentCorrect ?? 0,
+        ...(currentTime !== undefined ? { timeLimitSec: currentTime } : {}),
       });
       if (currentCorrect === null) {
         warnings.push(`Câu "${currentQ.slice(0, 40)}..." chưa ghi đáp án đúng, tạm chọn A.`);
@@ -183,9 +201,18 @@ export function parseQuestionsFromText(rawText: string): ParseResult {
     currentQ = '';
     opts = [null, null, null, null];
     currentCorrect = null;
+    currentTime = undefined;
   };
 
   for (const rawLine of lines) {
+    // Time line: "Thời gian: 20s" / "Time: 30"
+    const timeMatch = rawLine.match(/^(?:thời gian|time(?:\s*limit)?|duration)\s*[:\-]\s*(.+)$/i);
+    if (timeMatch) {
+      const parsedTime = parseTimeLimitSec(timeMatch[1]);
+      if (parsedTime !== undefined) currentTime = parsedTime;
+      continue;
+    }
+
     // Answer line: "Đáp án: B" / "Đáp án đúng: C" / "Answer: A"
     const ansMatch = rawLine.match(/^(?:đáp án(?: đúng)?|answer|correct|key)\s*[:\-]\s*(.+)$/i);
     if (ansMatch) {

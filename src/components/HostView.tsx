@@ -7,6 +7,7 @@ import {
   Award,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   Crown,
   ExternalLink,
@@ -71,6 +72,40 @@ const ShapeIcon: React.FC<{ shape: 'triangle' | 'diamond' | 'circle' | 'square' 
   );
 };
 
+const SAVED_QUESTIONS_KEY = 'quiz_saved_questions_v1';
+const SAVED_DURATION_KEY = 'quiz_default_duration_v1';
+const QUICK_DURATION_OPTIONS = [10, 15, 20, 30, 45, 60] as const;
+
+function loadSavedQuestions(): QuizQuestion[] {
+  try {
+    const raw = localStorage.getItem(SAVED_QUESTIONS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed as QuizQuestion[];
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_QUESTIONS;
+}
+
+function loadSavedDuration(): number {
+  try {
+    const raw = localStorage.getItem(SAVED_DURATION_KEY);
+    if (raw) {
+      const n = Number(raw);
+      if (Number.isFinite(n) && n >= 5 && n <= 300) {
+        return Math.round(n);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return 15;
+}
+
 export const HostView: React.FC<HostViewProps> = ({
   snapshot,
   connected,
@@ -80,7 +115,8 @@ export const HostView: React.FC<HostViewProps> = ({
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [copiedLink, setCopiedLink] = useState(false);
   const [isBankOpen, setIsBankOpen] = useState(false);
-  const [localQuestions, setLocalQuestions] = useState<QuizQuestion[]>(DEFAULT_QUESTIONS);
+  const [localQuestions, setLocalQuestions] = useState<QuizQuestion[]>(loadSavedQuestions);
+  const [localDefaultDuration, setLocalDefaultDuration] = useState<number>(loadSavedDuration);
   const [secondsLeft, setSecondsLeft] = useState(15);
   const [customBaseUrl, setCustomBaseUrl] = useState(() => {
     return localStorage.getItem('quiz_public_base_url') ?? '';
@@ -89,6 +125,7 @@ export const HostView: React.FC<HostViewProps> = ({
 
   const prevPhaseRef = useRef<string | null>(null);
   const lastBeepSecRef = useRef<number | null>(null);
+  const syncedSavedRef = useRef<string | null>(null);
 
   const isPrivateDevPreview =
     typeof window !== 'undefined' && window.location.hostname.includes('ais-dev-');
@@ -155,6 +192,21 @@ export const HostView: React.FC<HostViewProps> = ({
     }
   }, [snapshot?.phase, soundEnabled, snapshot]);
 
+  // Sync locally saved custom questions/duration once when room initializes
+  useEffect(() => {
+    if (!snapshot || syncedSavedRef.current === snapshot.roomCode) return;
+    syncedSavedRef.current = snapshot.roomCode;
+    const hasSavedQuestions = Boolean(localStorage.getItem(SAVED_QUESTIONS_KEY));
+    const hasSavedDuration = Boolean(localStorage.getItem(SAVED_DURATION_KEY));
+    if (hasSavedQuestions || hasSavedDuration) {
+      sendMessage({
+        type: 'HOST_SET_QUESTIONS',
+        questions: localQuestions,
+        defaultDurationSec: localDefaultDuration,
+      });
+    }
+  }, [snapshot, localQuestions, localDefaultDuration, sendMessage]);
+
   const handleCopyLink = async () => {
     if (!joinUrl) return;
     try {
@@ -166,9 +218,37 @@ export const HostView: React.FC<HostViewProps> = ({
     }
   };
 
-  const handleSaveQuestions = (next: QuizQuestion[]) => {
+  const handleSaveQuestions = (next: QuizQuestion[], nextDefaultDurationSec: number) => {
     setLocalQuestions(next);
-    sendMessage({ type: 'HOST_SET_QUESTIONS', questions: next });
+    setLocalDefaultDuration(nextDefaultDurationSec);
+    try {
+      localStorage.setItem(SAVED_QUESTIONS_KEY, JSON.stringify(next));
+      localStorage.setItem(SAVED_DURATION_KEY, String(nextDefaultDurationSec));
+    } catch {
+      // ignore storage errors
+    }
+    sendMessage({
+      type: 'HOST_SET_QUESTIONS',
+      questions: next,
+      defaultDurationSec: nextDefaultDurationSec,
+    });
+  };
+
+  const handleQuickDurationChange = (sec: number) => {
+    const updatedQuestions = localQuestions.map((q) => {
+      const copy = { ...q };
+      delete copy.timeLimitSec;
+      return copy;
+    });
+    setLocalDefaultDuration(sec);
+    setLocalQuestions(updatedQuestions);
+    try {
+      localStorage.setItem(SAVED_DURATION_KEY, String(sec));
+      localStorage.setItem(SAVED_QUESTIONS_KEY, JSON.stringify(updatedQuestions));
+    } catch {
+      // ignore
+    }
+    sendMessage({ type: 'HOST_SET_DURATION', durationSec: sec, applyToAll: true });
   };
 
   const handleBaseUrlChange = (val: string) => {
@@ -399,7 +479,7 @@ export const HostView: React.FC<HostViewProps> = ({
                     className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-[#172447] hover:bg-[#1E2E5A] border border-indigo-400/30 text-slate-100 text-sm font-semibold transition-colors cursor-pointer"
                   >
                     <FileSpreadsheet className="w-4 h-4 text-amber-400" />
-                    Bộ câu hỏi ({snapshot.questionsCount} câu)
+                    Sửa câu hỏi, đáp án & thời gian ({snapshot.questionsCount} câu)
                   </button>
                   <button
                     type="button"
@@ -416,18 +496,57 @@ export const HostView: React.FC<HostViewProps> = ({
             {/* Right Column: Live Joined Players */}
             <div className="lg:col-span-7 bg-gradient-to-b from-[#162347] via-[#111B36] to-[#0D152B] border border-violet-500/30 rounded-3xl p-8 flex flex-col justify-between shadow-[inset_0_1px_0_0_rgba(255,255,255,0.08)]">
               <div>
-                <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-indigo-500/20">
+                <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-indigo-500/20">
                   <div>
                     <h2 className="font-display text-2xl font-bold text-white tracking-wide">
                       Các đội đã tham gia
                     </h2>
                     <p className="text-sm text-slate-300 mt-0.5 tabular-nums">
-                      {players.length} đội trong phòng chờ · {snapshot.questionsCount} câu hỏi (15 giây/câu)
+                      {players.length} đội trong phòng chờ · {snapshot.questionsCount} câu hỏi ·{' '}
+                      {snapshot.hasCustomQuestionTimes
+                        ? 'Thời gian riêng từng câu'
+                        : `${snapshot.defaultDurationSec ?? snapshot.questionDurationSec} giây/câu`}
                     </p>
                   </div>
                   <div className="flex items-center gap-2 text-sm font-semibold text-cyan-300 tabular-nums">
                     <Users className="w-4 h-4" />
                     <span>{players.length} đội</span>
+                  </div>
+                </div>
+
+                {/* Quick Time Per Question Selector */}
+                <div className="mt-4 flex flex-wrap items-center justify-between gap-2 bg-[#0F1833] border border-indigo-400/25 rounded-2xl px-4 py-2.5">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-cyan-300">
+                    <Clock className="w-3.5 h-3.5" />
+                    Thời gian mỗi câu:
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {QUICK_DURATION_OPTIONS.map((sec) => {
+                      const active =
+                        !snapshot.hasCustomQuestionTimes &&
+                        (snapshot.defaultDurationSec ?? snapshot.questionDurationSec) === sec;
+                      return (
+                        <button
+                          key={sec}
+                          type="button"
+                          onClick={() => handleQuickDurationChange(sec)}
+                          className={`px-2.5 py-1 rounded-lg font-mono text-xs font-bold transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-cyan-500 text-slate-950'
+                              : 'bg-[#18264C] text-slate-200 hover:bg-[#223466]'
+                          }`}
+                        >
+                          {sec}s
+                        </button>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      onClick={() => setIsBankOpen(true)}
+                      className="px-2.5 py-1 rounded-lg bg-[#18264C] hover:bg-[#223466] border border-indigo-400/30 text-amber-300 text-xs font-semibold transition-colors cursor-pointer"
+                    >
+                      {snapshot.hasCustomQuestionTimes ? 'Đang tùy chỉnh từng câu' : 'Tùy chỉnh từng câu'}
+                    </button>
                   </div>
                 </div>
 
@@ -495,14 +614,24 @@ export const HostView: React.FC<HostViewProps> = ({
           >
             <div className="flex flex-wrap items-center justify-between gap-4 pb-6 border-b border-indigo-500/20">
               <div>
-                <div className="flex items-center gap-2 text-xs font-semibold text-cyan-300">
+                <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-cyan-300">
                   <span>Trang chuẩn bị</span>
                   <span aria-hidden="true">·</span>
                   <span className="tabular-nums">{snapshot.questionsCount} câu hỏi</span>
                   <span aria-hidden="true">·</span>
-                  <span>15 giây mỗi câu</span>
+                  <span>
+                    {snapshot.hasCustomQuestionTimes
+                      ? 'Thời gian theo từng câu'
+                      : `${snapshot.defaultDurationSec ?? snapshot.questionDurationSec} giây mỗi câu`}
+                  </span>
                   <span aria-hidden="true">·</span>
-                  <span>Bảng xếp hạng mỗi 5 câu & chung cuộc</span>
+                  <button
+                    type="button"
+                    onClick={() => setIsBankOpen(true)}
+                    className="underline decoration-cyan-400/50 hover:text-white cursor-pointer"
+                  >
+                    Sửa câu hỏi & thời gian
+                  </button>
                 </div>
                 <h1 className="font-display text-3xl font-extrabold text-white tracking-wide mt-2">
                   Các đội đang chuẩn bị vào thi
@@ -737,8 +866,8 @@ export const HostView: React.FC<HostViewProps> = ({
             <div className="shrink-0 flex items-center justify-between pt-1">
               {snapshot.phase === 'QUESTION_ACTIVE' ? (
                 <>
-                  <p className="text-sm text-slate-300">
-                    Hết 15 giây hệ thống sẽ tự động hiện đáp án.
+                  <p className="text-sm text-slate-300 tabular-nums">
+                    Hết {snapshot.questionDurationSec} giây hệ thống sẽ tự động hiện đáp án.
                   </p>
                   <button
                     type="button"
@@ -934,6 +1063,7 @@ export const HostView: React.FC<HostViewProps> = ({
       <QuestionBankModal
         isOpen={isBankOpen}
         questions={localQuestions}
+        defaultDurationSec={localDefaultDuration}
         onClose={() => setIsBankOpen(false)}
         onSaveQuestions={handleSaveQuestions}
       />

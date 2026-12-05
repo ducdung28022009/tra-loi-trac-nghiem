@@ -19,7 +19,13 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const QUESTION_DURATION_SEC = 15;
+const DEFAULT_QUESTION_DURATION_SEC = 15;
+
+function clampDurationSec(raw: unknown, fallback = DEFAULT_QUESTION_DURATION_SEC): number {
+  const num = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return fallback;
+  return Math.max(5, Math.min(300, Math.round(num)));
+}
 
 interface InternalPlayer {
   id: string;
@@ -41,6 +47,7 @@ interface GameRoom {
   roomCode: string;
   phase: GamePhase;
   questions: QuizQuestion[];
+  defaultDurationSec: number;
   currentQuestionIndex: number;
   questionStartedAt: number | null;
   questionEndsAt: number | null;
@@ -48,6 +55,11 @@ interface GameRoom {
   optionCounts: [number, number, number, number];
   hostSockets: Set<WebSocket>;
   players: Map<string, InternalPlayer>;
+}
+
+function getQuestionDurationSec(room: GameRoom, questionIndex: number): number {
+  const q = room.questions[questionIndex];
+  return clampDurationSec(q?.timeLimitSec, room.defaultDurationSec);
 }
 
 const rooms = new Map<string, GameRoom>();
@@ -81,6 +93,7 @@ function createRoom(preferredCode?: string): GameRoom {
     roomCode,
     phase: 'LOBBY_QR',
     questions: DEFAULT_QUESTIONS.map((q) => ({ ...q, options: [...q.options] as [string, string, string, string] })),
+    defaultDurationSec: DEFAULT_QUESTION_DURATION_SEC,
     currentQuestionIndex: 0,
     questionStartedAt: null,
     questionEndsAt: null,
@@ -122,12 +135,21 @@ function buildSnapshot(room: GameRoom, includeCorrectAnswer: boolean): RoomSnaps
       return b.correctCount - a.correctCount;
     });
 
+  const activeDurationSec = getQuestionDurationSec(room, room.currentQuestionIndex);
+  const hasCustomQuestionTimes = room.questions.some(
+    (item) =>
+      item.timeLimitSec !== undefined &&
+      clampDurationSec(item.timeLimitSec, room.defaultDurationSec) !== room.defaultDurationSec
+  );
+
   return {
     roomCode: room.roomCode,
     phase: room.phase,
     questionsCount: room.questions.length,
     currentQuestionIndex: room.currentQuestionIndex,
-    questionDurationSec: QUESTION_DURATION_SEC,
+    defaultDurationSec: room.defaultDurationSec,
+    questionDurationSec: showQuestion ? activeDurationSec : room.defaultDurationSec,
+    hasCustomQuestionTimes,
     questionEndsAt: room.questionEndsAt,
     serverNow: Date.now(),
     currentQuestion: showQuestion
@@ -178,12 +200,13 @@ function startQuestion(room: GameRoom, questionIndex: number) {
     return;
   }
 
+  const durationSec = getQuestionDurationSec(room, questionIndex);
   room.currentQuestionIndex = questionIndex;
   room.phase = 'QUESTION_ACTIVE';
   room.optionCounts = [0, 0, 0, 0];
   const now = Date.now();
   room.questionStartedAt = now;
-  room.questionEndsAt = now + QUESTION_DURATION_SEC * 1000;
+  room.questionEndsAt = now + durationSec * 1000;
 
   for (const player of room.players.values()) {
     player.hasAnsweredCurrent = false;
@@ -194,7 +217,7 @@ function startQuestion(room: GameRoom, questionIndex: number) {
 
   room.timerHandle = setTimeout(() => {
     revealCurrentQuestion(room);
-  }, QUESTION_DURATION_SEC * 1000);
+  }, durationSec * 1000);
 
   broadcastRoomState(room);
 }
@@ -204,6 +227,7 @@ function revealCurrentQuestion(room: GameRoom) {
   clearRoomTimer(room);
 
   const q = room.questions[room.currentQuestionIndex];
+  const durationMs = getQuestionDurationSec(room, room.currentQuestionIndex) * 1000;
   const counts: [number, number, number, number] = [0, 0, 0, 0];
 
   if (q) {
@@ -213,9 +237,9 @@ function revealCurrentQuestion(room: GameRoom) {
         if (player.currentAnswerIndex === q.correctIndex) {
           const elapsed = Math.max(
             0,
-            Math.min(QUESTION_DURATION_SEC * 1000, player.answerTimeMs ?? QUESTION_DURATION_SEC * 1000)
+            Math.min(durationMs, player.answerTimeMs ?? durationMs)
           );
-          const speedRatio = 1 - elapsed / (QUESTION_DURATION_SEC * 1000);
+          const speedRatio = 1 - elapsed / durationMs;
           const delta = Math.round(1000 + 500 * speedRatio);
           player.score += delta;
           player.lastRoundDelta = delta;
@@ -300,26 +324,57 @@ async function bootstrap() {
                 q.options.length === 4 &&
                 [0, 1, 2, 3].includes(q.correctIndex)
             )
-            .map((q, i) => ({
-              id: q.id || `q-${i + 1}`,
-              question: q.question.trim(),
-              options: [
-                String(q.options[0]).trim(),
-                String(q.options[1]).trim(),
-                String(q.options[2]).trim(),
-                String(q.options[3]).trim(),
-              ],
-              correctIndex: q.correctIndex,
-            }));
+            .map((q, i) => {
+              const sanitizedTime =
+                q.timeLimitSec !== undefined
+                  ? clampDurationSec(q.timeLimitSec, room.defaultDurationSec)
+                  : undefined;
+              return {
+                id: q.id || `q-${i + 1}`,
+                question: q.question.trim(),
+                options: [
+                  String(q.options[0]).trim(),
+                  String(q.options[1]).trim(),
+                  String(q.options[2]).trim(),
+                  String(q.options[3]).trim(),
+                ],
+                correctIndex: q.correctIndex,
+                ...(sanitizedTime !== undefined ? { timeLimitSec: sanitizedTime } : {}),
+              };
+            });
 
           if (sanitized.length === 0) {
             sendJson(ws, { type: 'ERROR', message: 'Không có câu hỏi hợp lệ trong danh sách.' });
             return;
           }
 
+          if (msg.defaultDurationSec !== undefined) {
+            room.defaultDurationSec = clampDurationSec(
+              msg.defaultDurationSec,
+              room.defaultDurationSec
+            );
+          }
+
           room.questions = sanitized;
           if (room.currentQuestionIndex >= room.questions.length) {
             room.currentQuestionIndex = 0;
+          }
+          broadcastRoomState(room);
+          break;
+        }
+
+        case 'HOST_SET_DURATION': {
+          const meta = socketMeta.get(ws);
+          if (!meta || meta.role !== 'host') return;
+          const room = rooms.get(meta.roomCode);
+          if (!room) return;
+          room.defaultDurationSec = clampDurationSec(msg.durationSec, room.defaultDurationSec);
+          if (msg.applyToAll) {
+            room.questions = room.questions.map((q) => {
+              const copy = { ...q };
+              delete copy.timeLimitSec;
+              return copy;
+            });
           }
           broadcastRoomState(room);
           break;
@@ -521,9 +576,10 @@ async function bootstrap() {
           const now = Date.now();
           if (room.questionEndsAt && now > room.questionEndsAt + 500) return;
 
+          const durationMs = getQuestionDurationSec(room, room.currentQuestionIndex) * 1000;
           player.hasAnsweredCurrent = true;
           player.currentAnswerIndex = msg.answerIndex;
-          player.answerTimeMs = room.questionStartedAt ? now - room.questionStartedAt : QUESTION_DURATION_SEC * 1000;
+          player.answerTimeMs = room.questionStartedAt ? now - room.questionStartedAt : durationMs;
           broadcastRoomState(room);
           break;
         }

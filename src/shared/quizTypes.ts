@@ -67,6 +67,7 @@ export interface QuizQuestion {
   question: string;
   options: [string, string, string, string];
   correctIndex: 0 | 1 | 2 | 3;
+  timeLimitSec?: number;
 }
 
 export type GamePhase =
@@ -103,7 +104,9 @@ export interface RoomSnapshot {
   phase: GamePhase;
   questionsCount: number;
   currentQuestionIndex: number;
+  defaultDurationSec: number;
   questionDurationSec: number;
+  hasCustomQuestionTimes: boolean;
   questionEndsAt: number | null;
   serverNow: number;
   currentQuestion: RoomQuestionView | null;
@@ -113,7 +116,16 @@ export interface RoomSnapshot {
 
 export type ClientToServerMessage =
   | { type: 'HOST_REGISTER'; roomCode?: string }
-  | { type: 'HOST_SET_QUESTIONS'; questions: QuizQuestion[] }
+  | {
+      type: 'HOST_SET_QUESTIONS';
+      questions: QuizQuestion[];
+      defaultDurationSec?: number;
+    }
+  | {
+      type: 'HOST_SET_DURATION';
+      durationSec: number;
+      applyToAll?: boolean;
+    }
   | { type: 'HOST_GO_READY' }
   | { type: 'HOST_START_QUESTION' }
   | { type: 'HOST_REVEAL_NOW' }

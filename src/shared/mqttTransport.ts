@@ -10,8 +10,14 @@ import type {
   ServerToClientMessage,
 } from './quizTypes';
 
-const QUESTION_DURATION_SEC = 15;
+const DEFAULT_QUESTION_DURATION_SEC = 15;
 const TOPIC_ROOT = 'dautruong-trac-nghiem/v1';
+
+function clampDurationSec(raw: unknown, fallback = DEFAULT_QUESTION_DURATION_SEC): number {
+  const num = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return fallback;
+  return Math.max(5, Math.min(300, Math.round(num)));
+}
 const BROKERS = [
   'wss://broker.emqx.io:8084/mqtt',
   'wss://broker.hivemq.com:8884/mqtt',
@@ -69,12 +75,18 @@ export class ServerlessTransport {
     ...q,
     options: [...q.options] as [string, string, string, string],
   }));
+  private defaultDurationSec = DEFAULT_QUESTION_DURATION_SEC;
   private currentQuestionIndex = 0;
   private questionStartedAt: number | null = null;
   private questionEndsAt: number | null = null;
   private timerHandle: number | null = null;
   private optionCounts: [number, number, number, number] = [0, 0, 0, 0];
   private players = new Map<string, InternalPlayer>();
+
+  private getQuestionDurationSec(index: number): number {
+    const q = this.questions[index];
+    return clampDurationSec(q?.timeLimitSec, this.defaultDurationSec);
+  }
 
   constructor(
     role: 'host' | 'player',
@@ -237,12 +249,21 @@ export class ServerlessTransport {
         return b.correctCount - a.correctCount;
       });
 
+    const activeDurationSec = this.getQuestionDurationSec(this.currentQuestionIndex);
+    const hasCustomQuestionTimes = this.questions.some(
+      (item) =>
+        item.timeLimitSec !== undefined &&
+        clampDurationSec(item.timeLimitSec, this.defaultDurationSec) !== this.defaultDurationSec
+    );
+
     return {
       roomCode: this.roomCode,
       phase: this.phase,
       questionsCount: this.questions.length,
       currentQuestionIndex: this.currentQuestionIndex,
-      questionDurationSec: QUESTION_DURATION_SEC,
+      defaultDurationSec: this.defaultDurationSec,
+      questionDurationSec: showQuestion ? activeDurationSec : this.defaultDurationSec,
+      hasCustomQuestionTimes,
       questionEndsAt: this.questionEndsAt,
       serverNow: Date.now(),
       currentQuestion: showQuestion
@@ -287,12 +308,13 @@ export class ServerlessTransport {
       return;
     }
 
+    const durationSec = this.getQuestionDurationSec(index);
     this.currentQuestionIndex = index;
     this.phase = 'QUESTION_ACTIVE';
     this.optionCounts = [0, 0, 0, 0];
     const now = Date.now();
     this.questionStartedAt = now;
-    this.questionEndsAt = now + QUESTION_DURATION_SEC * 1000;
+    this.questionEndsAt = now + durationSec * 1000;
 
     for (const p of this.players.values()) {
       p.hasAnsweredCurrent = false;
@@ -303,7 +325,7 @@ export class ServerlessTransport {
 
     this.timerHandle = window.setTimeout(() => {
       this.revealCurrentQuestion();
-    }, QUESTION_DURATION_SEC * 1000);
+    }, durationSec * 1000);
 
     this.broadcastHostState();
   }
@@ -313,6 +335,7 @@ export class ServerlessTransport {
     this.clearTimer();
 
     const q = this.questions[this.currentQuestionIndex];
+    const durationMs = this.getQuestionDurationSec(this.currentQuestionIndex) * 1000;
     const counts: [number, number, number, number] = [0, 0, 0, 0];
 
     if (q) {
@@ -322,12 +345,9 @@ export class ServerlessTransport {
           if (p.currentAnswerIndex === q.correctIndex) {
             const elapsed = Math.max(
               0,
-              Math.min(
-                QUESTION_DURATION_SEC * 1000,
-                p.answerTimeMs ?? QUESTION_DURATION_SEC * 1000
-              )
+              Math.min(durationMs, p.answerTimeMs ?? durationMs)
             );
-            const speedRatio = 1 - elapsed / (QUESTION_DURATION_SEC * 1000);
+            const speedRatio = 1 - elapsed / durationMs;
             const delta = Math.round(1000 + 500 * speedRatio);
             p.score += delta;
             p.lastRoundDelta = delta;
@@ -354,10 +374,46 @@ export class ServerlessTransport {
         break;
       case 'HOST_SET_QUESTIONS':
         if (Array.isArray(msg.questions) && msg.questions.length > 0) {
-          this.questions = msg.questions;
-          this.currentQuestionIndex = 0;
+          if (msg.defaultDurationSec !== undefined) {
+            this.defaultDurationSec = clampDurationSec(
+              msg.defaultDurationSec,
+              this.defaultDurationSec
+            );
+          }
+          this.questions = msg.questions.map((q, i) => {
+            const t =
+              q.timeLimitSec !== undefined
+                ? clampDurationSec(q.timeLimitSec, this.defaultDurationSec)
+                : undefined;
+            return {
+              id: q.id || `q-${i + 1}`,
+              question: q.question.trim(),
+              options: [
+                String(q.options[0]).trim(),
+                String(q.options[1]).trim(),
+                String(q.options[2]).trim(),
+                String(q.options[3]).trim(),
+              ],
+              correctIndex: q.correctIndex,
+              ...(t !== undefined ? { timeLimitSec: t } : {}),
+            };
+          });
+          if (this.currentQuestionIndex >= this.questions.length) {
+            this.currentQuestionIndex = 0;
+          }
           this.broadcastHostState();
         }
+        break;
+      case 'HOST_SET_DURATION':
+        this.defaultDurationSec = clampDurationSec(msg.durationSec, this.defaultDurationSec);
+        if (msg.applyToAll) {
+          this.questions = this.questions.map((q) => {
+            const copy = { ...q };
+            delete copy.timeLimitSec;
+            return copy;
+          });
+        }
+        this.broadcastHostState();
         break;
       case 'HOST_GO_READY':
         this.clearTimer();
@@ -468,11 +524,10 @@ export class ServerlessTransport {
       const now = Date.now();
       if (this.questionEndsAt && now > this.questionEndsAt + 500) return;
 
+      const durationMs = this.getQuestionDurationSec(this.currentQuestionIndex) * 1000;
       player.hasAnsweredCurrent = true;
       player.currentAnswerIndex = msg.answerIndex;
-      player.answerTimeMs = this.questionStartedAt
-        ? now - this.questionStartedAt
-        : QUESTION_DURATION_SEC * 1000;
+      player.answerTimeMs = this.questionStartedAt ? now - this.questionStartedAt : durationMs;
       this.broadcastHostState();
     }
   }

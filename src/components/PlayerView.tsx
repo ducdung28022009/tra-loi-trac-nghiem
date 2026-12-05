@@ -299,7 +299,10 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
               <CartoonAvatar avatar={me.avatar} size={112} />
             </div>
             <p className="text-xs font-semibold text-cyan-300 mt-4">
-              Trang chuẩn bị · {snapshot.questionsCount} câu hỏi · 15 giây/câu
+              Trang chuẩn bị · {snapshot.questionsCount} câu hỏi ·{' '}
+              {snapshot.hasCustomQuestionTimes
+                ? 'Thời gian theo từng câu'
+                : `${snapshot.defaultDurationSec ?? snapshot.questionDurationSec} giây/câu`}
             </p>
             <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-white tracking-wide mt-1">
               Sẵn sàng tranh tài chưa?
@@ -437,7 +440,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
                     {isCorrect
                       ? `Chính xác! +${me.lastRoundDelta.toLocaleString('vi-VN')} điểm`
                       : timedOut
-                        ? 'Đã hết 15 giây!'
+                        ? `Đã hết ${snapshot.questionDurationSec} giây!`
                         : 'Chưa chính xác'}
                   </h1>
 
